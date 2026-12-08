@@ -2,6 +2,7 @@ import argparse
 import json
 import socket
 import sys
+import threading
 
 
 def valid_port(value):
@@ -29,71 +30,68 @@ def show_health(health):
 
 
 def play(connection):
-    # Read messages from the server
-    with connection.makefile("r") as stream:
-        for line in stream:
+    can_attack = threading.Event()
+    lock = threading.Lock()
+
+    def read_input():
+        while True:
             try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                print("Invalid message received.")
-                continue
-
-            msg_type = message.get("msg_type")
-
-            if msg_type == "LOBBY_WAIT":
-                print(message["message"])
-
-            elif msg_type == "GAME_START":
-                print()
-                print("=== TERMINAL DUALZ ===")
-                print(f"You are {message['player_id']}")
-                print("Game started!")
-
-                show_health(message["health"])
-
-            elif msg_type == "ROUND_RESULT":
-                print()
-                print(f"{message['attacker']} attacked!")
-                print(f"Damage: {message['damage']}")
-
-                show_health(message["health"])
-
-            elif msg_type == "GAME_OVER":
-                print()
-                print("=== GAME OVER ===")
-                print(message["message"])
-
-                show_health(message["health"])
+                choice = input()
+            except (EOFError, KeyboardInterrupt):
                 return
 
-            elif msg_type == "ERROR":
-                print("Error:", message["message"])
-                continue
+            with lock:
+                if can_attack.is_set() and choice == "":
+                    can_attack.clear()
+                    try:
+                        send_message(connection, {
+                            "msg_type": "MOVE",
+                            "action": "ATTACK"
+                        })
+                    except OSError:
+                        return
 
-            else:
-                print("Unknown message.")
-                continue
+    threading.Thread(target=read_input, daemon=True).start()
 
-            # Ask player to attack when it is their turn
-            if msg_type in ("GAME_START", "ROUND_RESULT"):
-                if message["your_turn"]:
-                    print("Your Turn!")
+    with connection.makefile("r") as stream:
+        for line in stream:
+            message = json.loads(line)
+            msg_type = message.get("msg_type")
 
-                    while True:
-                        choice = input("Press Enter to attack: ")
+            with lock:
+                if msg_type in ("LOBBY_WAIT", "PLAYER_DISCONNECTED"):
+                    can_attack.clear()
+                    print(message["message"])
 
-                        if choice == "":
-                            break
+                elif msg_type == "ERROR":
+                    print("Error:", message["message"])
 
-                        print("Just press Enter.")
+                elif msg_type == "GAME_OVER":
+                    can_attack.clear()
+                    print(message["message"])
+                    show_health(message["health"])
+                    return
 
-                    send_message(connection, {
-                        "msg_type": "MOVE",
-                        "action": "ATTACK"
-                    })
+                elif msg_type in ("GAME_START", "ROUND_RESULT", "STATE_RESUME"):
+                    can_attack.clear()
 
-                else:
-                    print("Waiting for other player...")
+                    if msg_type == "GAME_START":
+                        print("=== TERMINAL DUALZ ===")
+                        print(f"You are {message['player_id']}")
+                    elif msg_type == "STATE_RESUME":
+                        print("STATE_RESUME: Game state restored.")
+                    else:
+                        print(f"{message['attacker']} dealt {message['damage']} damage.")
+
+                    show_health(message["health"])
+                    print(f"Round: {message['turn_number']}")
+                    print(f"Active player: {message['active_turn']}")
+
+                    if message["your_turn"]:
+                        can_attack.set()
+                        print("Your turn! Press Enter to attack.")
+                    else:
+                        print("Waiting for other player...")
 
     print("Disconnected from server.")
 
@@ -114,6 +112,13 @@ def main():
         type=valid_port,
         required=True,
         help="Port number (1024-65535)"
+    )
+
+    parser.add_argument(
+        "-n", "--name",
+        choices=["Player1", "Player2"],
+        required=True,
+        help="Player ID"
     )
 
     args = parser.parse_args()
@@ -140,7 +145,7 @@ def main():
 
         send_message(connection, {
             "msg_type": "CONNECT",
-            "player_id": "Player"
+            "player_id": args.name
         })
 
         play(connection)
